@@ -83,10 +83,19 @@ def get_jeans_moments(x_star, y_star, z_star, params_baryon, params_halo, potent
 
 get_jeans_moments_vmap = jax.vmap(get_jeans_moments, in_axes=(0,0,0,None,None,None,None,None))
 
-@partial(jax.jit, static_argnames=('potential_func', 'density_func'))
+@partial(jax.jit, static_argnames=('potential_func', 'density_func', 'particle_batch_size'))
 def get_w0_new(w0, key1, key2, key3, n_particles,
-               params_baryon, params_halo, potential_func, density_func):
-    jeans_moments = get_jeans_moments_vmap(w0[:,0], w0[:,1], w0[:,2], params_baryon, params_halo, potential_func, density_func, 1.)
+               params_baryon, params_halo, potential_func, density_func,
+               particle_batch_size=500):
+    def _moments_one(pos):
+        return get_jeans_moments(
+            pos[0], pos[1], pos[2],
+            params_baryon, params_halo, potential_func, density_func, 1.0,
+        )
+
+    # Chunk particle evaluations to avoid XLA multi-output fusion memory blow-up
+    # when outer-vmapped across MCMC chains.
+    jeans_moments = jax.lax.map(_moments_one, w0, batch_size=particle_batch_size)
     v_rot, sig_R, sig_z, sig_phi = jeans_moments
     n = w0.shape[0]
     g1, g2, g3 = jax.random.normal(key1, (n,)), jax.random.normal(key2, (n,)), jax.random.normal(key3, (n,))
@@ -217,10 +226,10 @@ get_jeans_moments_improved_vmap = jax.vmap(
 
 
 @partial(jax.jit, static_argnames=('potential_func_axi', 'density_func', 'n_particles',
-                                   'z_int_max', 'anisotropy_b'))
+                                   'z_int_max', 'anisotropy_b', 'particle_batch_size'))
 def get_w0_new_improved(w0, key1, key2, key3, n_particles,
                         params_baryon, params_halo, potential_func_axi, density_func,
-                        z_int_max=5.0, anisotropy_b=1.0):
+                        z_int_max=5.0, anisotropy_b=1.0, particle_batch_size=500):
     """Initial conditions from the improved Jeans solver.
 
     Pass the FULL potential here: the m=0 (axisymmetric) average needed by the Jeans
@@ -239,9 +248,16 @@ def get_w0_new_improved(w0, key1, key2, key3, n_particles,
     # evaluate_phi_axisymmetric (the m=0 coefficient, free); for a generic analytic
     # potential wrap it with utils.axisymmetrize_potential.  Doing the 8-point average
     # here instead cost a 3x slowdown for an identical answer (agrees to 0.017 km/s).
-    v_rot, sig_R, sig_z, sig_phi = get_jeans_moments_improved_vmap(
-        w0[:, 0], w0[:, 1], w0[:, 2], params_baryon, params_halo,
-        potential_func_axi, density_func, anisotropy_b, z_int_max, 1000)
+    def _moments_one(pos):
+        return get_jeans_moments_improved(
+            pos[0], pos[1], pos[2],
+            params_baryon, params_halo,
+            potential_func_axi, density_func, anisotropy_b, z_int_max, 1000,
+        )
+
+    v_rot, sig_R, sig_z, sig_phi = jax.lax.map(
+        _moments_one, w0, batch_size=particle_batch_size,
+    )
 
     n = w0.shape[0]
     vR   = jax.random.normal(key1, (n,)) * sig_R
